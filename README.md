@@ -9,7 +9,9 @@
 ![300 sayfalık iki belgede yalnızca değişen satırlar ve çevreleri](ekran-goruntuleri/yalnizca-degisiklikler.png)
 
 ## Kullanım
-1. [Son sürümden](https://github.com/umutlab/ne-degisti/releases/latest) zip dosyasını indir, aç ve `NeDegisti.exe`'yi çalıştır (kurulum gerekmez).
+1. [Son sürümden](https://github.com/umutlab/ne-degisti/releases/latest) birini indir:
+   - **Kurulum:** `NeDegisti-…-kurulum.exe` (yönetici izni istemez, Başlat menüsüne eklenir).
+   - **Taşınabilir:** `NeDegisti-…-windows.zip`; zip'i aç ve `NeDegisti.exe`'yi çalıştır.
 2. İki PDF'i pencereye sürükle (tarihi eski olan "Eski" sayılır) ya da "Seç…" ile seç.
 3. Kırmızı `−` silinen, yeşil `+` eklenen, `~` değişen satırdır; değişen kelimeler koyu boyanır.
 
