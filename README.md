@@ -2,8 +2,14 @@
 
 İki PDF arasında neyin değiştiğini gösteren Windows uygulaması.
 
+![İki sözleşmenin yan yana karşılaştırması: değişen ücret ve süre vurgulu, silinen madde kırmızı, eklenen madde yeşil](ekran-goruntuleri/karsilastirma.png)
+
+"Yalnızca değişiklikler" görünümü, uzun belgelerde değişmeyen satırları gizler:
+
+![300 sayfalık iki belgede yalnızca değişen satırlar ve çevreleri](ekran-goruntuleri/yalnizca-degisiklikler.png)
+
 ## Kullanım
-1. [Son sürümden](https://github.com/umutlab/ne-degisti/releases/latest) `NeDegisti.exe` dosyasını indirip aç (kurulum gerekmez).
+1. [Son sürümden](https://github.com/umutlab/ne-degisti/releases/latest) zip dosyasını indir, aç ve `NeDegisti.exe`'yi çalıştır (kurulum gerekmez).
 2. İki PDF'i pencereye sürükle (tarihi eski olan "Eski" sayılır) ya da "Seç…" ile seç.
 3. Kırmızı `−` silinen, yeşil `+` eklenen, `~` değişen satırdır; değişen kelimeler koyu boyanır.
 
@@ -19,7 +25,7 @@ cargo build --release
 ## Güncellemeler
 Uygulama her açılışta ve "Güncellemeleri denetle" düğmesiyle bu deponun son sürümünü sorar; yeniyse indirme sayfasını açmayı önerir. Kendiliğinden hiçbir şey indirmez.
 
-Yeni sürüm çıkarmak için `Cargo.toml` içindeki `version` değerini artır, derle ve aynı numaralı etiketle (ör. `v0.2.0`) `.exe` dosyasını içeren bir Release yayınla.
+Yeni sürüm çıkarmak için `Cargo.toml` içindeki `version` değerini artır, derle ve aynı numaralı etiketle (ör. `v0.2.0`) `.exe` dosyasını (zip içinde) içeren bir Release yayınla.
 
 ## Testler
 ```powershell
