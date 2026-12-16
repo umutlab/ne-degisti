@@ -1,7 +1,7 @@
 ; Kurulum programı. Derlemek için (Inno Setup 6):
 ;   cargo build --release
 ;   ISCC.exe installer\NeDegisti.iss
-#define Surum "0.1.0"
+#define Surum "0.1.1"
 
 [Setup]
 AppId={{7B0C8E2A-4F53-4C1E-9A6D-2E8B5D1F9A34}
@@ -15,6 +15,7 @@ PrivilegesRequired=lowest
 DefaultDirName={autopf}\Ne Degisti
 DisableProgramGroupPage=yes
 LicenseFile=..\LICENSE
+SetupIconFile=..\assets\simge.ico
 UninstallDisplayIcon={app}\NeDegisti.exe
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible

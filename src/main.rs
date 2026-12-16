@@ -19,11 +19,16 @@ fn main() -> eframe::Result {
     }
     // `ne-degisti.exe eski.pdf yeni.pdf` (or files dropped onto the .exe).
     let files: Vec<PathBuf> = args.map(PathBuf::from).take(2).collect();
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([1100.0, 720.0])
+        .with_min_inner_size([720.0, 420.0])
+        .with_drag_and_drop(true);
+    // The window would otherwise show the toolkit's own icon.
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/simge.png")) {
+        viewport = viewport.with_icon(icon);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1100.0, 720.0])
-            .with_min_inner_size([720.0, 420.0])
-            .with_drag_and_drop(true),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(

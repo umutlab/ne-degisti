@@ -1,6 +1,6 @@
 [package]
 name = "ne-degisti"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "MIT"
 description = "İki PDF arasında ne değiştiğini gösterir"
@@ -16,6 +16,9 @@ semver = "1"
 serde_json = "1"
 similar = "3"
 ureq = { version = "3", features = ["platform-verifier"] }
+
+[build-dependencies]
+winresource = "0.1"
 
 [profile.release]
 lto = true
