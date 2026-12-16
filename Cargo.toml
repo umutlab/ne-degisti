@@ -1,0 +1,32 @@
+[package]
+name = "ne-degisti"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "İki PDF arasında ne değiştiğini gösterir"
+# Güncelleme denetimi için GitHub depo adresi, ör. "https://github.com/kullanici/ne-degisti"
+repository = "https://github.com/umutlab/ne-degisti"
+
+[dependencies]
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "links"] }
+pdf-extract = "0.12"
+rayon = "1"
+rfd = "0.18"
+semver = "1"
+serde_json = "1"
+similar = "3"
+ureq = "3"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+
+# Parsing speed matters even in debug test runs.
+[profile.dev.package."*"]
+opt-level = 2
+
+[dev-dependencies]
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Threading"] }
