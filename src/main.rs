@@ -6,7 +6,7 @@ use eframe::egui;
 use std::path::{Path, PathBuf};
 
 fn main() -> eframe::Result {
-    ne_degisti::sandbox::preload_system_libraries();
+    ne_degisti::sandbox::restrict_dll_search();
     let mut args = std::env::args_os().skip(1).peekable();
     if args
         .peek()

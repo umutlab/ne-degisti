@@ -2,12 +2,18 @@
 //! Nothing is downloaded or executed; the UI only opens the release page.
 use semver::Version;
 use std::time::Duration;
+use ureq::tls::{RootCerts, TlsConfig};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateStatus {
     NotConfigured,
     UpToDate,
-    Available { version: String, url: String },
+    /// The repository has no published release, or cannot be seen.
+    NoRelease,
+    Available {
+        version: String,
+        url: String,
+    },
     Failed(String),
 }
 
@@ -62,6 +68,13 @@ pub fn check(repository: &str, current: &str) -> UpdateStatus {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(TIMEOUT))
         .https_only(true)
+        // Trust what Windows trusts, so HTTPS-scanning antivirus and company
+        // proxies do not break the check.
+        .tls_config(
+            TlsConfig::builder()
+                .root_certs(RootCerts::PlatformVerifier)
+                .build(),
+        )
         .user_agent("ne-degisti-update-check")
         .build()
         .into();
@@ -76,7 +89,7 @@ pub fn check(repository: &str, current: &str) -> UpdateStatus {
     match body {
         Ok(json) => evaluate(current, &slug, &json),
         // GitHub answers 404 while a repository has no release yet.
-        Err(ureq::Error::StatusCode(404)) => UpdateStatus::UpToDate,
+        Err(ureq::Error::StatusCode(404)) => UpdateStatus::NoRelease,
         Err(_) => UpdateStatus::Failed("Güncelleme sunucusuna ulaşılamadı.".into()),
     }
 }

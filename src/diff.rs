@@ -2,6 +2,7 @@
 use crate::layout::wrap;
 use similar::{Algorithm, ChangeTag, DiffTag, TextDiff, capture_diff_slices_deadline};
 use std::cmp::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,7 +54,7 @@ pub struct Comparison {
     pub coarse: bool,
 }
 
-/// How far ahead to look for the partner of an edited line.
+/// How far off the diagonal partners are sought in very large blocks.
 const PAIR_WINDOW: usize = 40;
 /// Minimum share of common words for two lines to count as one edited line.
 const PAIR_RATIO: f32 = 0.4;
@@ -68,31 +69,59 @@ struct Line {
 }
 
 /// One entry per non-empty line, with runs of whitespace collapsed.
-/// Very long lines are cut so that no single row is expensive to draw.
 fn lines(pages: &[String]) -> Vec<Line> {
     let mut out = Vec::new();
     for (index, page) in pages.iter().enumerate() {
         for raw in page.lines() {
             let text = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-            if text.is_empty() {
-                continue;
+            if !text.is_empty() {
+                out.push(Line {
+                    page: index + 1,
+                    text,
+                });
             }
-            let page = index + 1;
-            if text.len() <= MAX_LINE_CHARS {
-                out.push(Line { page, text });
-                continue;
+        }
+    }
+    out
+}
+
+/// Cuts very long rows so that no single one is expensive to draw. Done after
+/// diffing, so that an edit does not shift the cuts and fake more changes.
+fn split_long(rows: Vec<Row>) -> Vec<Row> {
+    let long = |cell: &Option<Cell>| {
+        cell.as_ref().is_some_and(|c| {
+            c.segments.iter().map(|s| s.text.len()).sum::<usize>() > MAX_LINE_CHARS
+        })
+    };
+    let parts = |cell: Option<Cell>| -> Vec<Cell> {
+        let Some(cell) = cell else {
+            return Vec::new();
+        };
+        wrap(&cell.segments, MAX_LINE_CHARS)
+            .into_iter()
+            .map(|segments| Cell {
+                page: cell.page,
+                segments,
+            })
+            .collect()
+    };
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        if !long(&row.old) && !long(&row.new) {
+            out.push(row);
+            continue;
+        }
+        let (mut old, mut new) = (parts(row.old).into_iter(), parts(row.new).into_iter());
+        loop {
+            let (old, new) = (old.next(), new.next());
+            if old.is_none() && new.is_none() {
+                break;
             }
-            let long = [Segment {
-                text,
-                changed: false,
-            }];
-            out.extend(wrap(&long, MAX_LINE_CHARS).into_iter().map(|part| {
-                let text: String = part.into_iter().map(|s| s.text).collect();
-                Line {
-                    page,
-                    text: text.trim_end().to_string(),
-                }
-            }));
+            out.push(Row {
+                kind: row.kind,
+                old,
+                new,
+            });
         }
     }
     out
@@ -193,37 +222,123 @@ fn added(line: &Line) -> Row {
     }
 }
 
-/// Turns a replaced block into edited, removed and added rows, keeping order.
-fn replaced(old: &[Line], new: &[Line], deadline: Instant, rows: &mut Vec<Row>) {
+/// Largest block compared line against line; bigger ones only near the diagonal.
+const FULL_ALIGN_CELLS: usize = 250_000;
+
+/// Picks the pairs of edited lines in a replaced block: the order preserving
+/// matching with the highest total similarity.
+fn align(
+    old: &[Line],
+    new: &[Line],
+    deadline: Instant,
+    cancel: &AtomicBool,
+) -> Vec<(usize, usize)> {
+    #[derive(Clone, Copy)]
+    enum Step {
+        SkipOld,
+        SkipNew,
+        Pair,
+    }
+    let (n, m) = (old.len(), new.len());
     let new_words: Vec<Vec<&str>> = new.iter().map(sorted_words).collect();
-    let mut next_new = 0;
-    for old_line in old {
-        let words = sorted_words(old_line);
-        let end = if Instant::now() < deadline {
-            new.len().min(next_new + PAIR_WINDOW)
+    // Columns of the score table computed for each row of it.
+    let band = PAIR_WINDOW.max(m / n + 2);
+    let columns = |i: usize| {
+        if n.saturating_mul(m) <= FULL_ALIGN_CELLS {
+            (0, m)
         } else {
-            next_new
-        };
-        // Best match wins; a small distance penalty prefers the nearer of equals.
-        let best = (next_new..end)
-            .filter_map(|j| {
-                let score = similarity(old_line, &words, &new[j], &new_words[j]);
-                (score >= PAIR_RATIO).then_some((j, score - (j - next_new) as f32 * 0.002))
-            })
-            .max_by(|a, b| a.1.total_cmp(&b.1));
-        match best {
-            Some((j, _)) => {
-                rows.extend(new[next_new..j].iter().map(added));
-                rows.push(edited(old_line, &new[j], deadline));
-                next_new = j + 1;
+            let middle = i * m / n;
+            (middle.saturating_sub(band), (middle + band).min(m))
+        }
+    };
+
+    let mut steps: Vec<(usize, Vec<Step>)> = Vec::with_capacity(n + 1);
+    let (mut start, end) = columns(0);
+    let mut previous = vec![0.0f32; end - start + 1];
+    steps.push((start, vec![Step::SkipNew; previous.len()]));
+    for i in 1..=n {
+        if cancel.load(AtomicOrdering::Relaxed) {
+            return Vec::new();
+        }
+        let words = sorted_words(&old[i - 1]);
+        let (from, to) = columns(i);
+        let in_time = Instant::now() < deadline;
+        let above = |j: usize| j.checked_sub(start).and_then(|k| previous.get(k).copied());
+        let mut scores: Vec<f32> = Vec::with_capacity(to - from + 1);
+        let mut row = Vec::with_capacity(to - from + 1);
+        for j in from..=to {
+            let mut best = (above(j).unwrap_or(f32::MIN), Step::SkipOld);
+            if let Some(&left) = scores.last()
+                && left > best.0
+            {
+                best = (left, Step::SkipNew);
             }
-            None => rows.push(removed(old_line)),
+            if let Some(diagonal) = j.checked_sub(1).and_then(above)
+                && in_time
+            {
+                let score = similarity(&old[i - 1], &words, &new[j - 1], &new_words[j - 1]);
+                if score >= PAIR_RATIO && diagonal + score > best.0 {
+                    best = (diagonal + score, Step::Pair);
+                }
+            }
+            scores.push(best.0);
+            row.push(best.1);
+        }
+        steps.push((from, row));
+        previous = scores;
+        start = from;
+    }
+
+    let mut pairs = Vec::new();
+    let (mut i, mut j) = (n, m);
+    while i > 0 && j > 0 {
+        let (from, row) = &steps[i];
+        match j.checked_sub(*from).and_then(|k| row.get(k)) {
+            Some(Step::Pair) => {
+                i -= 1;
+                j -= 1;
+                pairs.push((i, j));
+            }
+            Some(Step::SkipNew) => j -= 1,
+            Some(Step::SkipOld) => i -= 1,
+            // Right of the band: move back into it.
+            None => j -= 1,
         }
     }
+    pairs.reverse();
+    pairs
+}
+
+/// Turns a replaced block into edited, removed and added rows, keeping order.
+fn replaced(
+    old: &[Line],
+    new: &[Line],
+    deadline: Instant,
+    cancel: &AtomicBool,
+    rows: &mut Vec<Row>,
+) {
+    let (mut next_old, mut next_new) = (0, 0);
+    for (i, j) in align(old, new, deadline, cancel) {
+        rows.extend(old[next_old..i].iter().map(removed));
+        rows.extend(new[next_new..j].iter().map(added));
+        rows.push(edited(&old[i], &new[j], deadline));
+        (next_old, next_new) = (i + 1, j + 1);
+    }
+    rows.extend(old[next_old..].iter().map(removed));
     rows.extend(new[next_new..].iter().map(added));
 }
 
 pub fn compare(old_pages: &[String], new_pages: &[String]) -> Comparison {
+    compare_until(old_pages, new_pages, &AtomicBool::new(false))
+}
+
+/// Like `compare`, but gives up on pairing once `cancel` is set; the result is
+/// then coarse and meant to be thrown away.
+pub fn compare_until(
+    old_pages: &[String],
+    new_pages: &[String],
+    cancel: &AtomicBool,
+) -> Comparison {
     let (old, new) = (lines(old_pages), lines(new_pages));
     let old_text: Vec<&str> = old.iter().map(|l| l.text.as_str()).collect();
     let new_text: Vec<&str> = new.iter().map(|l| l.text.as_str()).collect();
@@ -242,7 +357,13 @@ pub fn compare(old_pages: &[String], new_pages: &[String]) -> Comparison {
             })),
             DiffTag::Delete => rows.extend(old[old_range].iter().map(removed)),
             DiffTag::Insert => rows.extend(new[new_range].iter().map(added)),
-            DiffTag::Replace => replaced(&old[old_range], &new[new_range], deadline, &mut rows),
+            DiffTag::Replace => replaced(
+                &old[old_range],
+                &new[new_range],
+                deadline,
+                cancel,
+                &mut rows,
+            ),
         }
     }
 
@@ -257,7 +378,7 @@ pub fn compare(old_pages: &[String], new_pages: &[String]) -> Comparison {
     }
     let coarse = Instant::now() >= deadline;
     Comparison {
-        rows,
+        rows: split_long(rows),
         stats,
         coarse,
     }
@@ -396,6 +517,41 @@ mod tests {
                 .all(|r| r.new.as_ref().unwrap().text().chars().count() <= MAX_LINE_CHARS)
         );
         assert_eq!(c.stats, Stats::default());
+    }
+
+    #[test]
+    fn a_similar_new_value_further_down_does_not_break_the_alignment() {
+        let c = compare(
+            &pages(&["150,00\n275,40\n310,25"]),
+            &pages(&["162,00\n281,40\n333,25\n151,00"]),
+        );
+        assert_eq!(
+            kinds(&c),
+            [Kind::Changed, Kind::Changed, Kind::Changed, Kind::Added]
+        );
+    }
+
+    #[test]
+    fn one_word_added_to_a_very_long_line_is_one_small_change() {
+        let old: String = (0..1500).map(|i| format!("sözcük{i} ")).collect();
+        let c = compare(&pages(&[&old]), &pages(&[&format!("yeni {old}")]));
+        assert_eq!(
+            c.stats,
+            Stats {
+                added: 0,
+                removed: 0,
+                changed: 1
+            }
+        );
+        let marked: String = c
+            .rows
+            .iter()
+            .filter_map(|r| r.new.as_ref())
+            .flat_map(|cell| &cell.segments)
+            .filter(|s| s.changed)
+            .map(|s| s.text.as_str())
+            .collect();
+        assert_eq!(marked.trim(), "yeni");
     }
 
     #[test]

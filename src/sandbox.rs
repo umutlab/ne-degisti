@@ -6,9 +6,10 @@ use std::process::Child;
 const MAX_WORKER_MEMORY: usize = 1536 * 1024 * 1024;
 
 /// Puts a worker in a job that caps its memory and ends it when the app exits.
-/// Best effort: if Windows refuses, the worker still has the timeout.
+/// Returns false if Windows refused, so that the worker is not left unlimited.
 #[cfg(windows)]
-pub fn confine(child: &Child) {
+#[must_use]
+pub fn confine(child: &Child) -> bool {
     use std::os::windows::io::AsRawHandle;
     use std::sync::OnceLock;
     use windows_sys::Win32::System::JobObjects::{
@@ -31,42 +32,36 @@ pub fn confine(child: &Child) {
             JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
         limits.ProcessMemoryLimit = MAX_WORKER_MEMORY;
         // SAFETY: pointer and length describe `limits`, alive during the call.
-        unsafe {
+        let limited = unsafe {
             SetInformationJobObject(
                 job,
                 JobObjectExtendedLimitInformation,
                 (&raw const limits).cast(),
                 size_of_val(&limits) as u32,
-            );
-        }
-        job as usize
+            )
+        };
+        if limited == 0 { 0 } else { job as usize }
     });
-    if job != 0 {
-        // SAFETY: both handles are open; `child` outlives the call.
-        unsafe { AssignProcessToJobObject(job as _, child.as_raw_handle()) };
-    }
+    // SAFETY: both handles are open; `child` outlives the call.
+    job != 0 && unsafe { AssignProcessToJobObject(job as _, child.as_raw_handle()) } != 0
 }
 
-/// Loads OpenGL from System32 before the window library asks for it by name,
-/// so an `opengl32.dll` planted next to the `.exe` is never picked up.
+/// Makes later loads by bare name (graphics fallbacks and the like) search
+/// System32 only. The imports of the `.exe` itself are covered at link time.
 #[cfg(windows)]
-pub fn preload_system_libraries() {
-    use windows_sys::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+pub fn restrict_dll_search() {
+    use windows_sys::Win32::System::LibraryLoader::{
+        LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
+    };
 
-    let name: Vec<u16> = "opengl32.dll\0".encode_utf16().collect();
-    // SAFETY: `name` is a NUL terminated UTF-16 string; the handle argument is
-    // reserved and must be null.
-    unsafe {
-        LoadLibraryExW(
-            name.as_ptr(),
-            std::ptr::null_mut(),
-            LOAD_LIBRARY_SEARCH_SYSTEM32,
-        );
-    }
+    // SAFETY: takes only a flag and changes this process's search order.
+    unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) };
 }
 
 #[cfg(not(windows))]
-pub fn confine(_child: &Child) {}
+pub fn confine(_child: &Child) -> bool {
+    true
+}
 
 #[cfg(not(windows))]
-pub fn preload_system_libraries() {}
+pub fn restrict_dll_search() {}

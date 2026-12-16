@@ -1,5 +1,8 @@
 //! PDF -> text per page. Input files are untrusted.
-use pdf_extract::{Object, PlainTextOutput, output_doc_page};
+use crate::prepare::{annotation_text, is_damaged, prepare};
+use pdf_extract::{
+    MediaBox, ObjectId, OutputDev, OutputError, PlainTextOutput, Transform, output_doc_page,
+};
 use rayon::prelude::*;
 use serde_json::{Value, json};
 use std::io::{Read, Write};
@@ -26,6 +29,8 @@ pub struct Document {
     pub pages: Vec<String>,
     /// 1-based numbers of pages that could not be read.
     pub failed_pages: Vec<usize>,
+    /// Pages with characters the parser could not decode.
+    pub garbled_pages: Vec<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,102 +90,6 @@ fn read_limited(path: &Path) -> Result<Vec<u8>, ExtractError> {
     Ok(bytes)
 }
 
-/// Most glyph widths expanded per font; CIDs are 16 bit.
-const MAX_WIDTHS: i64 = 65_536;
-
-fn resolve<'a>(doc: &'a pdf_extract::Document, object: &'a Object) -> &'a Object {
-    doc.dereference(object).map_or(object, |(_, target)| target)
-}
-
-/// Rewrites a `/W` array so that every entry has the `cid [w ...]` form.
-fn as_width_lists(doc: &pdf_extract::Document, widths: &[Object]) -> Vec<Object> {
-    let mut out = Vec::new();
-    let mut budget = MAX_WIDTHS;
-    let mut rest = widths;
-    while let [first, second, tail @ ..] = rest {
-        let Ok(first) = resolve(doc, first).as_i64() else {
-            break;
-        };
-        match resolve(doc, second) {
-            Object::Array(list) => {
-                out.push(first.into());
-                out.push(list.clone().into());
-                rest = tail;
-            }
-            last => {
-                let (Ok(last), [width, after @ ..]) = (last.as_i64(), tail) else {
-                    break;
-                };
-                let count = last.saturating_sub(first).saturating_add(1);
-                if first >= 0 && (1..=budget).contains(&count) {
-                    budget -= count;
-                    let width = resolve(doc, width).clone();
-                    out.push(first.into());
-                    out.push(vec![width; count as usize].into());
-                }
-                rest = after;
-            }
-        }
-    }
-    out
-}
-
-/// Nesting searched for font dictionaries written inline.
-const MAX_DEPTH: usize = 8;
-
-/// Returns a copy of `object` with CID width ranges expanded, or `None` if it
-/// holds nothing to fix. References are not followed: every indirect object is
-/// visited on its own.
-fn fixed_widths(doc: &pdf_extract::Document, object: &Object, depth: usize) -> Option<Object> {
-    if depth > MAX_DEPTH {
-        return None;
-    }
-    match object {
-        Object::Array(items) => {
-            let mut copy = None;
-            for (index, item) in items.iter().enumerate() {
-                if let Some(fixed) = fixed_widths(doc, item, depth + 1) {
-                    copy.get_or_insert_with(|| items.clone())[index] = fixed;
-                }
-            }
-            copy.map(Object::Array)
-        }
-        Object::Dictionary(dict) => {
-            let mut copy = None;
-            for (key, value) in dict.iter() {
-                if let Some(fixed) = fixed_widths(doc, value, depth + 1) {
-                    copy.get_or_insert_with(|| dict.clone())
-                        .set(key.clone(), fixed);
-                }
-            }
-            let is_cid_font = dict
-                .get(b"Subtype")
-                .and_then(Object::as_name)
-                .is_ok_and(|name| name.starts_with(b"CIDFontType"));
-            if is_cid_font {
-                let widths = dict.get(b"W").map(|w| resolve(doc, w));
-                if let Ok(Object::Array(widths)) = widths {
-                    let lists = as_width_lists(doc, widths);
-                    copy.get_or_insert_with(|| dict.clone()).set("W", lists);
-                }
-            }
-            copy.map(Object::Dictionary)
-        }
-        _ => None,
-    }
-}
-
-/// Works around `pdf-extract` 0.12 reading the range form of CID glyph widths
-/// (`first last width`) as zero width, which put spaces inside words.
-fn expand_width_ranges(doc: &mut pdf_extract::Document) {
-    let fixed: Vec<_> = doc
-        .objects
-        .iter()
-        .filter_map(|(&id, object)| Some((id, fixed_widths(doc, object, 0)?)))
-        .collect();
-    doc.objects.extend(fixed);
-}
-
 /// PDFs often store "fi" or "fl" as one glyph; plain letters read and compare better.
 fn fold_ligatures(text: String) -> String {
     if !text.chars().any(|c| ('\u{FB00}'..='\u{FB04}').contains(&c)) {
@@ -215,15 +124,67 @@ fn check_text_size(pages: &[String]) -> Result<(), ExtractError> {
     Ok(())
 }
 
-fn page_text(doc: &pdf_extract::Document, number: u32) -> Option<String> {
+/// Passes characters on to the text writer and counts the undecodable ones.
+struct Counting<'a> {
+    inner: PlainTextOutput<&'a mut String>,
+    unreadable: usize,
+}
+
+impl OutputDev for Counting<'_> {
+    fn begin_page(
+        &mut self,
+        page: u32,
+        media: &MediaBox,
+        art: Option<(f64, f64, f64, f64)>,
+    ) -> Result<(), OutputError> {
+        self.inner.begin_page(page, media, art)
+    }
+    fn end_page(&mut self) -> Result<(), OutputError> {
+        self.inner.end_page()
+    }
+    fn output_character(
+        &mut self,
+        trm: &Transform,
+        width: f64,
+        spacing: f64,
+        font_size: f64,
+        text: &str,
+    ) -> Result<(), OutputError> {
+        if text.is_empty() || text.contains(['\0', '\u{FFFD}']) {
+            self.unreadable += 1;
+        }
+        self.inner
+            .output_character(trm, width, spacing, font_size, text)
+    }
+    fn begin_word(&mut self) -> Result<(), OutputError> {
+        self.inner.begin_word()
+    }
+    fn end_word(&mut self) -> Result<(), OutputError> {
+        self.inner.end_word()
+    }
+    fn end_line(&mut self) -> Result<(), OutputError> {
+        self.inner.end_line()
+    }
+}
+
+/// The text of one page and whether some of it could not be decoded.
+fn page_text(doc: &pdf_extract::Document, number: u32, id: ObjectId) -> Option<(String, bool)> {
     // The parser panics on some malformed input; one bad page must not lose the rest.
     catch_unwind(AssertUnwindSafe(|| {
-        let mut text = String::new();
-        {
-            let mut output = PlainTextOutput::new(&mut text);
-            output_doc_page(doc, &mut output, number).ok()?;
+        if is_damaged(doc, id) {
+            return None;
         }
-        Some(fold_ligatures(text))
+        let mut text = String::new();
+        let unreadable = {
+            let mut output = Counting {
+                inner: PlainTextOutput::new(&mut text),
+                unreadable: 0,
+            };
+            output_doc_page(doc, &mut output, number).ok()?;
+            output.unreadable
+        };
+        text.push_str(&annotation_text(doc, id));
+        Some((fold_ligatures(text), unreadable > 0))
     }))
     .ok()
     .flatten()
@@ -241,29 +202,34 @@ pub fn extract(path: &Path) -> Result<Document, ExtractError> {
         if doc.is_encrypted() {
             doc.decrypt("").map_err(|_| ExtractError::Encrypted)?;
         }
-        expand_width_ranges(&mut doc);
+        prepare(&mut doc);
         Ok(doc)
     })
     .map_err(|_| ExtractError::Broken)??;
 
-    let numbers: Vec<u32> = doc.get_pages().keys().copied().collect();
-    if numbers.is_empty() {
+    let pages: Vec<(u32, ObjectId)> = doc.get_pages().into_iter().collect();
+    if pages.is_empty() {
         return Err(ExtractError::Broken);
     }
-    if numbers.len() > MAX_PAGES {
+    if pages.len() > MAX_PAGES {
         return Err(ExtractError::TooManyPages);
     }
-    let texts: Vec<Option<String>> = numbers.par_iter().map(|&n| page_text(&doc, n)).collect();
+    let texts: Vec<_> = pages
+        .par_iter()
+        .map(|&(number, id)| page_text(&doc, number, id))
+        .collect();
     if texts.iter().all(Option::is_none) {
         return Err(ExtractError::Broken);
     }
 
     let mut result = Document::default();
-    for (index, text) in texts.into_iter().enumerate() {
-        if text.is_none() {
-            result.failed_pages.push(index + 1);
+    for (index, page) in texts.into_iter().enumerate() {
+        match page {
+            None => result.failed_pages.push(index + 1),
+            Some((_, true)) => result.garbled_pages.push(index + 1),
+            Some(_) => {}
         }
-        result.pages.push(text.unwrap_or_default());
+        result.pages.push(page.map(|p| p.0).unwrap_or_default());
     }
     check_text_size(&result.pages)?;
     Ok(result)
@@ -271,7 +237,11 @@ pub fn extract(path: &Path) -> Result<Document, ExtractError> {
 
 pub fn to_wire(result: &Result<Document, ExtractError>) -> String {
     match result {
-        Ok(doc) => json!({ "pages": doc.pages, "failed": doc.failed_pages }),
+        Ok(doc) => json!({
+            "pages": doc.pages,
+            "failed": doc.failed_pages,
+            "garbled": doc.garbled_pages,
+        }),
         Err(error) => json!({ "error": *error as u8 }),
     }
     .to_string()
@@ -289,15 +259,19 @@ pub fn from_wire(wire: &str) -> Result<Document, ExtractError> {
             .and_then(Value::as_array)
             .ok_or(ExtractError::Broken)
     };
+    let numbers = |key: &str| {
+        let list = array(key)?
+            .iter()
+            .filter_map(|n| n.as_u64().map(|n| n as usize));
+        Ok::<Vec<usize>, ExtractError>(list.collect())
+    };
     Ok(Document {
         pages: array("pages")?
             .iter()
             .map(|p| p.as_str().map(str::to_string).ok_or(ExtractError::Broken))
             .collect::<Result<_, _>>()?,
-        failed_pages: array("failed")?
-            .iter()
-            .filter_map(|n| n.as_u64().map(|n| n as usize))
-            .collect(),
+        failed_pages: numbers("failed")?,
+        garbled_pages: numbers("garbled")?,
     })
 }
 
@@ -333,7 +307,12 @@ pub fn extract_isolated(path: &Path, cancel: &AtomicBool) -> Result<Document, Ex
         command.creation_flags(CREATE_NO_WINDOW);
     }
     let mut child = command.spawn().map_err(|_| ExtractError::Unreadable)?;
-    crate::sandbox::confine(&child);
+    if !crate::sandbox::confine(&child) {
+        // Never read an untrusted file without the memory limit.
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(ExtractError::Unreadable);
+    }
     let Some(stdout) = child.stdout.take() else {
         return Err(ExtractError::Broken);
     };
@@ -368,57 +347,6 @@ pub fn extract_isolated(path: &Path, cancel: &AtomicBool) -> Result<Document, Ex
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pdf_extract::dictionary;
-
-    #[test]
-    fn width_ranges_are_rewritten_to_the_list_form() {
-        let mut doc = pdf_extract::Document::new();
-        let list = doc.add_object(vec![700.into()]);
-        let font = doc.add_object(dictionary! {
-            "Subtype" => "CIDFontType2",
-            "W" => vec![3.into(), 5.into(), 250.into(), 9.into(), Object::Reference(list)],
-        });
-        expand_width_ranges(&mut doc);
-        let widths = doc.get_dictionary(font).unwrap().get(b"W").unwrap();
-        let expected: Vec<Object> = vec![
-            3.into(),
-            vec![250.into(), 250.into(), 250.into()].into(),
-            9.into(),
-            vec![700.into()].into(),
-        ];
-        assert_eq!(widths.as_array().unwrap(), &expected);
-    }
-
-    #[test]
-    fn absurd_width_ranges_are_ignored() {
-        let mut doc = pdf_extract::Document::new();
-        let font = doc.add_object(dictionary! {
-            "Subtype" => "CIDFontType0",
-            "W" => vec![0.into(), i64::MAX.into(), 250.into(), 7.into()],
-        });
-        expand_width_ranges(&mut doc);
-        let widths = doc.get_dictionary(font).unwrap().get(b"W").unwrap();
-        assert_eq!(widths.as_array().unwrap().len(), 0);
-    }
-
-    #[test]
-    fn inline_descendant_fonts_are_fixed_too() {
-        let mut doc = pdf_extract::Document::new();
-        let font = doc.add_object(dictionary! {
-            "Subtype" => "Type0",
-            "DescendantFonts" => vec![Object::Dictionary(dictionary! {
-                "Subtype" => "CIDFontType2",
-                "W" => vec![1.into(), 2.into(), 300.into()],
-            })],
-        });
-        expand_width_ranges(&mut doc);
-        let outer = doc.get_dictionary(font).unwrap();
-        let inner = outer.get(b"DescendantFonts").unwrap().as_array().unwrap()[0]
-            .as_dict()
-            .unwrap();
-        assert_eq!(inner.get(b"W").unwrap().as_array().unwrap().len(), 2);
-    }
-
     #[test]
     fn a_document_with_absurd_amounts_of_text_is_refused() {
         assert_eq!(check_text_size(&["kısa".into()]), Ok(()));

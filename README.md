@@ -27,7 +27,6 @@ cargo test
 ```
 `cargo test -- --ignored` güncelleme denetimini gerçek GitHub'a karşı dener.
 
-Tasarım notu: [docs/superpowers/specs/2026-12-16-ne-degisti-design.md](docs/superpowers/specs/2026-12-16-ne-degisti-design.md)
 
 ## Lisans
 [MIT](LICENSE)

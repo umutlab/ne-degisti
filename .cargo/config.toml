@@ -1,3 +1,5 @@
-# Link the C runtime statically so the .exe runs without extra installs.
+# crt-static: the .exe runs without extra installs.
+# DEPENDENTLOADFLAG 0x800: DLLs the .exe imports are taken from System32 only,
+# so one planted next to it (say in Downloads) is never loaded.
 [target.x86_64-pc-windows-msvc]
-rustflags = ["-C", "target-feature=+crt-static"]
+rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=/DEPENDENTLOADFLAG:0x800"]

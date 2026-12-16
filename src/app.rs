@@ -197,6 +197,9 @@ impl App {
                     Update::Done(UpdateStatus::UpToDate) => {
                         ui.label("Uygulama güncel.");
                     }
+                    Update::Done(UpdateStatus::NoRelease) => {
+                        ui.label("Yayınlanmış sürüm bulunamadı.");
+                    }
                     Update::Done(UpdateStatus::NotConfigured) => {
                         ui.label(RichText::new("Güncelleme adresi ayarlanmamış.").weak());
                     }
@@ -326,7 +329,12 @@ impl App {
         let Some(path) = dialog.save_file() else {
             return;
         };
-        let text = report::to_text(&outcome.comparison, &file_name(old), &file_name(new));
+        let text = report::to_text(
+            &outcome.comparison,
+            &file_name(old),
+            &file_name(new),
+            &outcome.warnings,
+        );
         self.notice = Some(match std::fs::write(&path, text) {
             Ok(()) => format!("Rapor kaydedildi: {}", path.display()),
             Err(error) => format!("Rapor kaydedilemedi: {error}"),
@@ -368,7 +376,9 @@ impl App {
                     .lines
                     .iter()
                     .position(|l| matches!(l, Line::Text { row: r, .. } if *r >= row));
-                self.scroll_to = Some(line.unwrap_or(0) + 2);
+                // Past the last shown row, stay at the end rather than jump to the top.
+                let last = view.lines.len().saturating_sub(1);
+                self.scroll_to = Some(line.unwrap_or(last) + 2);
             }
             self.view = Some(view);
             // The toolbar was drawn without the change count; draw again.
@@ -379,7 +389,12 @@ impl App {
         };
 
         if view.lines.is_empty() {
-            return center(ui, "Fark bulunamadı: iki belgenin metni aynı.");
+            let message = if outcome.warnings.is_empty() {
+                "Fark bulunamadı: iki belgenin metni aynı."
+            } else {
+                "Okunabilen metinde fark yok; yukarıdaki uyarılara bakın."
+            };
+            return center(ui, message);
         }
 
         ui.spacing_mut().item_spacing.y = 0.0;
@@ -472,18 +487,32 @@ fn run_comparison(old: &Path, new: &Path, cancel: &AtomicBool) -> Result<Outcome
     let mut warnings = Vec::new();
     for (path, doc) in [(old, &old_doc), (new, &new_doc)] {
         let name = file_name(path);
-        if !doc.failed_pages.is_empty() {
-            let pages: Vec<String> = doc
-                .failed_pages
-                .iter()
-                .take(20)
-                .map(ToString::to_string)
-                .collect();
-            warnings.push(format!(
-                "⚠ {name}: {} sayfa okunamadı ({}). Bu sayfalar karşılaştırmada boş sayıldı.",
-                doc.failed_pages.len(),
-                pages.join(", ")
-            ));
+        let blank: Vec<usize> = doc
+            .pages
+            .iter()
+            .enumerate()
+            .filter(|(i, text)| text.trim().is_empty() && !doc.failed_pages.contains(&(i + 1)))
+            .map(|(i, _)| i + 1)
+            .collect();
+        for (pages, problem) in [
+            (&doc.failed_pages, "okunamadı ve boş sayıldı"),
+            (
+                &doc.garbled_pages,
+                "içinde çözülemeyen harf var; fark gözden kaçabilir",
+            ),
+            (
+                &blank,
+                "içinde yazı yok (resim olabilir); resimler karşılaştırılmaz",
+            ),
+        ] {
+            if !pages.is_empty() {
+                let list: Vec<String> = pages.iter().take(20).map(ToString::to_string).collect();
+                let list = list.join(", ");
+                warnings.push(format!(
+                    "⚠ {name}: {} sayfa {problem} (sayfa {list}).",
+                    pages.len()
+                ));
+            }
         }
         if doc.pages.iter().all(|p| p.trim().is_empty()) {
             return Err(format!(
@@ -491,7 +520,7 @@ fn run_comparison(old: &Path, new: &Path, cancel: &AtomicBool) -> Result<Outcome
             ));
         }
     }
-    let comparison = diff::compare(&old_doc.pages, &new_doc.pages);
+    let comparison = diff::compare_until(&old_doc.pages, &new_doc.pages, cancel);
     if comparison.coarse {
         warnings.push(
             "⚠ Belgeler çok farklı olduğu için bazı değişiklikler 'silinen + eklenen' olarak gösteriliyor."
